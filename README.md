@@ -82,7 +82,58 @@ The implementation is more concise than the official one, and you can directly i
       <img src="https://github.com/CedarSnowy/swisstable/blob/main/img/arm/iterate_performance_log.png" width="500" height="400" alt="arm iterate" />
     </td>
   </tr>
+
+  <!-- 并发 map 行：perf_test.cpp 同场景（insert / find / erase / clear / iterate，100..10M 元素），8 线程绑核，
+       ConcurrentUnorderedMap vs boost::unordered::concurrent_flat_map 1.86 vs std::unordered_map + shared_mutex，3 次运行取中位数 -->
+
+  <tr>
+    <td align="center" valign="middle"><strong>concurrent insert</strong></td>
+    <td align="center">-</td>
+    <td align="center">
+      <img src="https://github.com/CedarSnowy/swisstable/blob/main/img/arm/concurrent_insert_performance_log.png" width="500" height="400" alt="arm concurrent insert" />
+    </td>
+  </tr>
+
+  <tr>
+    <td align="center" valign="middle"><strong>concurrent find</strong></td>
+    <td align="center">-</td>
+    <td align="center">
+      <img src="https://github.com/CedarSnowy/swisstable/blob/main/img/arm/concurrent_find_performance_log.png" width="500" height="400" alt="arm concurrent find" />
+    </td>
+  </tr>
+
+  <tr>
+    <td align="center" valign="middle"><strong>concurrent erase</strong></td>
+    <td align="center">-</td>
+    <td align="center">
+      <img src="https://github.com/CedarSnowy/swisstable/blob/main/img/arm/concurrent_erase_performance_log.png" width="500" height="400" alt="arm concurrent erase" />
+    </td>
+  </tr>
+
+  <tr>
+    <td align="center" valign="middle"><strong>concurrent clear</strong></td>
+    <td align="center">-</td>
+    <td align="center">
+      <img src="https://github.com/CedarSnowy/swisstable/blob/main/img/arm/concurrent_clear_performance_log.png" width="500" height="400" alt="arm concurrent clear" />
+    </td>
+  </tr>
+
+  <tr>
+    <td align="center" valign="middle"><strong>concurrent iterate</strong></td>
+    <td align="center">-</td>
+    <td align="center">
+      <img src="https://github.com/CedarSnowy/swisstable/blob/main/img/arm/concurrent_iterate_performance_log.png" width="500" height="400" alt="arm concurrent iterate" />
+    </td>
+  </tr>
 </table>
+
+concurrent rows: the same scenario as the single-threaded rows above (perf_test.cpp: insert / find / erase / clear /
+iterate over 100 .. 10M int -> int entries, find and erase keys drawn from [0, 2N) so about half hit, iterate = 10
+traversals, total time per phase), run with 8 threads pinned one per core on ConcurrentUnorderedMap,
+boost::unordered::concurrent_flat_map (Boost 1.86) and std::unordered_map + std::shared_mutex (one lock per
+operation); clear of the concurrent map is erase_if over all shards; iterate visits every shard under a read guard with
+FlatTable::ctraverse (SwissTable (ctraverse)); the cbegin/cend + operator++ path is shown for reference.
+ARM Neoverse N2, GCC 11.5 -O3 -march=native, medians of 3 runs.
 
 ## usage
 

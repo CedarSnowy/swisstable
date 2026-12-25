@@ -349,18 +349,26 @@ public:
     iterator end() { return iterator(nullptr, kInvalidIdx, kInvalidIdx); }
     const_iterator cend() const { return const_iterator(nullptr, kInvalidIdx, kInvalidIdx); }
 
-    iterator find(const key_type &k) {
-        bool found = false;
-        iterator it = find_internal<iterator>(k, get_gidx(h1(get_hash(k))), h2(get_hash(k)), found);
+    // Pass the full result of this table's hasher for the supplied key.
+    iterator find_with_hash(const key_type &k, size_t hash) {
+        bool found;
+        iterator it = find_internal<iterator>(k, get_gidx(h1(hash)), h2(hash), found);
         return found ? it : end();
     }
 
-    const_iterator cfind(const key_type &k) const {
-        bool found = false;
-        const_iterator it =
-            find_internal<const_iterator>(k, get_gidx(h1(get_hash(k))), h2(get_hash(k)), found);
+    iterator find(const key_type &k) { return find_with_hash(k, get_hash(k)); }
+
+    template <bool Prefetch = false>
+    const_iterator cfind_with_hash(const key_type &k, size_t hash) const {
+        const size_t group = get_gidx(h1(hash));
+        if (Prefetch && _capacity >= 1024 && group < _capacity)
+            __builtin_prefetch(_data + group, 0, 1);
+        bool found;
+        const_iterator it = find_internal<const_iterator>(k, group, h2(hash), found);
         return found ? it : cend();
     }
+
+    const_iterator cfind(const key_type &k) const { return cfind_with_hash(k, get_hash(k)); }
 
     bool contains(const key_type &key) const { return cfind(key) != cend(); }
 
@@ -368,66 +376,82 @@ public:
     std::pair<iterator, bool> emplace(Args &&...args) {
         entry_base entry(std::forward<Args>(args)...);
         bool found = false;
-        iterator it = locate(get_key<key_type, entry_base>(entry), found);
+        const auto &key = get_key<key_type, entry_base>(entry);
+        const size_t hash = get_hash(key);
+        iterator it = locate(key, found, hash);
         if (found) {
             return {it, false};
         }
-        entry_base *entry_ptr = prepare_construct(it._group_idx, it._slot_idx, h2_of(get_key<key_type, entry_base>(entry)));
+        entry_base *entry_ptr = prepare_construct(it._group_idx, it._slot_idx, h2(hash));
         std::allocator_traits<Allocator>::construct(get_allocator(), entry_ptr, std::move(entry));
         return {it, true};
     }
 
     iterator insert_reserve(key_type &&k, bool &found) {
-        iterator it = locate(k, found);
-        if (!found) {
-            entry_base *entry_ptr = prepare_slot(it._group_idx, it._slot_idx, h2_of(k));
-            memset(reinterpret_cast<char *>(entry_ptr) + sizeof(key_type), 0,
-                   sizeof(entry_base) - sizeof(key_type));
-            std::allocator_traits<Allocator>::construct(get_allocator(), reinterpret_cast<key_type *>(entry_ptr), std::move(k));
-        }
-        return it;
+        return reserve_key(std::move(k), found, get_hash(k));
     }
 
     iterator insert_reserve(const key_type &k, bool &found) {
-        iterator it = locate(k, found);
-        if (!found) {
-            entry_base *entry_ptr = prepare_slot(it._group_idx, it._slot_idx, h2_of(k));
-            memset(reinterpret_cast<char *>(entry_ptr) + sizeof(key_type), 0,
-                   sizeof(entry_base) - sizeof(key_type));
-            std::allocator_traits<Allocator>::construct(get_allocator(), reinterpret_cast<key_type *>(entry_ptr), k);
-        }
-        return it;
+        return insert_reserve(k, found, get_hash(k));
+    }
+
+    iterator insert_reserve(const key_type &k, bool &found, size_t hash) {
+        return reserve_key(k, found, hash);
     }
 
     std::pair<iterator, bool> insert(const entry_base &entry) {
         bool found = false;
-        iterator it = locate(get_key<key_type, entry_base>(entry), found);
+        const auto &key = get_key<key_type, entry_base>(entry);
+        const size_t hash = get_hash(key);
+        iterator it = locate(key, found, hash);
         if (found) {
             return {it, false};
         }
-        entry_base *entry_ptr = prepare_construct(it._group_idx, it._slot_idx,
-                                                  h2_of(get_key<key_type, entry_base>(entry)));
+        entry_base *entry_ptr = prepare_construct(it._group_idx, it._slot_idx, h2(hash));
         std::allocator_traits<Allocator>::construct(get_allocator(), entry_ptr, entry);
         return {it, true};
     }
 
     std::pair<iterator, bool> insert(entry_base &&entry) {
         bool found = false;
-        iterator it = locate(get_key<key_type, entry_base>(entry), found);
+        const auto &key = get_key<key_type, entry_base>(entry);
+        const size_t hash = get_hash(key);
+        iterator it = locate(key, found, hash);
         if (found) {
             return {it, false};
         }
-        entry_base *entry_ptr = prepare_construct(it._group_idx, it._slot_idx,
-                                                  h2_of(get_key<key_type, entry_base>(entry)));
+        entry_base *entry_ptr = prepare_construct(it._group_idx, it._slot_idx, h2(hash));
         std::allocator_traits<Allocator>::construct(get_allocator(), entry_ptr, std::move(entry));
         return {it, true};
     }
 
-    iterator erase(iterator it) {
-        if (it == end()) {
-            return it;
+    // Delete without searching for a successor.
+    void erase_at(iterator it) {
+        if (it != end()) erase_at(it._group_idx, it._slot_idx);
+    }
+
+    // Pred may update values but must not change keys or restructure the table.
+    template <class Pred>
+    size_t erase_if(Pred &&pred) {
+        size_t erased = 0;
+        for (size_t group = 0; group < _capacity; group += group_size) {
+            // Erasing leaves the other entries in place. Ignore mirrored bytes.
+            uint16_t mask = match_full(group);
+            while (mask) {
+                const size_t slot = ctz16(mask);
+                if (group + slot >= _capacity) break;
+                if (pred(_data[group + slot])) {
+                    erase_at(group, slot);
+                    ++erased;
+                }
+                mask &= mask - 1;
+            }
         }
-        erase_at(it._group_idx, it._slot_idx);
+        return erased;
+    }
+
+    iterator erase(iterator it) {
+        erase_at(it);
         ++it;
         return it;
     }
@@ -459,6 +483,12 @@ public:
 
     template <typename Iter, typename Callback>
     void traverse_impl(Iter start, Iter dest, Callback &&callback) {
+        traverse_slots(_data, start, dest, callback);
+    }
+
+private:
+    template <typename Entry, typename Iter, typename Callback>
+    void traverse_slots(Entry *data, Iter start, Iter dest, Callback &callback) const {
         if (start == Iter(nullptr, kInvalidIdx, kInvalidIdx)) {
             return;
         }
@@ -473,18 +503,26 @@ public:
             uint16_t used_slot = match_full(gidx);
             while (used_slot) {
                 size_t sidx = ctz16(used_slot);
-                if (ST_UNLIKELY(gidx + sidx > dest_true_idx || gidx + sidx == _capacity)) {
+                if (ST_UNLIKELY(gidx + sidx >= dest_true_idx)) {
                     return;
                 }
-                callback(_data[gidx + sidx]);
+                callback(data[gidx + sidx]);
                 used_slot &= used_slot - 1;
             }
         }
     }
 
+public:
+    // Keep the mutable callback overload for existing callers.
     template <typename Callback>
     void ctraverse(const_iterator start, const_iterator dest, Callback &&callback) {
         traverse_impl(start, dest, std::forward<Callback>(callback));
+    }
+
+    template <typename Callback>
+    void ctraverse(const_iterator start, const_iterator dest, Callback &&callback) const {
+        const entry_base *data = _data;
+        traverse_slots(data, start, dest, callback);
     }
 
     template <typename Callback>
@@ -494,13 +532,28 @@ public:
 
     void reserve(size_t size) { rehash(size); }
 
+protected:
+    size_t get_hash(const key_type &key) const { return _store.hash_func(key); }
+
+    template <class K, class... Args>
+    std::pair<iterator, bool> emplace_key(K &&key, size_t hash, Args &&...args) {
+        bool found;
+        iterator it = locate(key, found, hash);
+        if (found) return {it, false};
+
+        // Publish the control byte only after both key and value exist.
+        const size_t index = get_true_idx(it._group_idx, it._slot_idx);
+        std::allocator_traits<Allocator>::construct(get_allocator(), &_data[index],
+                                                    std::forward<K>(key), std::forward<Args>(args)...);
+        prepare_slot(it._group_idx, it._slot_idx, h2(hash));
+        return {it, true};
+    }
+
 private:
     static constexpr size_t align(size_t x, size_t a) { return (x + a - 1) & (~(a - 1)); }
-    size_t get_hash(const key_type &key) const { return _store.hash_func(key); }
     bool cmp_key(const key_type &k1, const key_type &k2) const { return _store.cmp(k1, k2); }
     static constexpr size_t h1(const size_t hash) { return hash >> 7; }
     static constexpr int8_t h2(const size_t hash) { return static_cast<int8_t>(hash & 0x7F); }
-    int8_t h2_of(const key_type &key) const { return h2(get_hash(key)); }
     static bool is_full(int8_t meta) { return meta >= 0; }
     static constexpr size_t next_capacity(size_t capacity) { return 2 * capacity + 1; }
     bool should_grow() const { return _store._available == 0; }
@@ -647,17 +700,16 @@ private:
     #endif
     }
 
-    // check whether the first slot is empty.
-    // if the first slot is empty, can ensure the whole group is empty,
-    // sometimes can help skip probing
-    bool check_first(size_t group_idx) const {
-        return _ctrl[group_idx] == Ctrl::EMPTY;
+    // Probe groups may start at any slot and wrap past END. Iterators must
+    // use the same aligned groups as begin() and operator++().
+    template <class Iter>
+    Iter iterator_at(size_t index) const {
+        const size_t slot = index % group_size;
+        return Iter(const_cast<self_type *>(this), index - slot, slot);
     }
 
-    // used by find.
-    // if exists, return the match iterator.
-    // if not exists, return the iterator of an empty or deleted slot.
-    template <typename Iter>
+    // On a miss, only insertion probes need an empty or deleted slot.
+    template <typename Iter, bool ForInsert = false>
     Iter find_internal(const key_type &key, size_t group_main_idx, int8_t hash_h2, bool &found) const {
         Iter it;
         bool record = false;
@@ -666,15 +718,6 @@ private:
             size_t group_idx = get_true_idx(gidx, 0);
             size_t slot_idx = 0; // idx of the slot in a group, range [0, 15]
             size_t true_idx = 0; // idx of the slot in the whole _data.
-            if (check_first(group_idx)) {
-                found = false;
-                if (!record) {
-                    it._table = const_cast<self_type *>(this);
-                    it._group_idx = group_idx;
-                    it._slot_idx = 0;
-                }
-                return it;
-            }
             uint16_t mask = match_meta(group_idx, hash_h2);
             while (mask) {
                 slot_idx = ctz16(mask);
@@ -682,39 +725,49 @@ private:
                 entry_base *entry_ptr = &_data[true_idx];
                 if (cmp_key(get_key<key_type, entry_base>(*entry_ptr), key)) {
                     found = true;
-                    it._table = const_cast<self_type *>(this);
-                    it._group_idx = group_idx;
-                    it._slot_idx = slot_idx;
-                    return it;
+                    return iterator_at<Iter>(true_idx);
                 }
                 mask &= mask - 1;
             }
-            // current group doesn't contain the key, try to find empty or delete.
-            // if found, record it and no need to search in following loops.
-            if (!record) {
-                mask = match_empty_or_delete(group_idx);
+            const uint16_t empty = match_meta(group_idx, static_cast<int8_t>(Ctrl::EMPTY));
+            // Remember the first tombstone, but keep checking for duplicates until EMPTY.
+            if (ForInsert && !record) {
+                const uint16_t deleted = match_meta(group_idx, static_cast<int8_t>(Ctrl::DELETED));
+                mask = deleted ? deleted : empty;
                 if (mask) {
                     record = true;
-                    it._table = const_cast<self_type *>(this);
-                    it._group_idx = group_idx;
-                    it._slot_idx = ctz16(mask);
+                    it = iterator_at<Iter>(get_true_idx(group_idx, ctz16(mask)));
                 }
+            }
+            if (empty) {
+                break;
             }
         }
         found = false;
         return it;
     }
 
-    // hash the key, find its slot; grow and re-find if the table is full.
+    template <class K>
+    iterator reserve_key(K &&k, bool &found, size_t hash) {
+        iterator it = locate(k, found, hash);
+        if (!found) {
+            entry_base *ptr = prepare_slot(it._group_idx, it._slot_idx, h2(hash));
+            memset(reinterpret_cast<char *>(ptr) + sizeof(key_type), 0, sizeof(entry_base) - sizeof(key_type));
+            std::allocator_traits<Allocator>::construct(get_allocator(), reinterpret_cast<key_type *>(ptr),
+                                                        std::forward<K>(k));
+        }
+        return it;
+    }
+
+    // Grow and re-probe with the same hash if the table is full.
     // if found, return the match iterator; otherwise return an empty/deleted slot.
-    iterator locate(const key_type &k, bool &found) {
-        size_t hash_32 = get_hash(k);
-        size_t gidx = get_gidx(h1(hash_32));
-        iterator it = find_internal<iterator>(k, gidx, h2(hash_32), found);
+    iterator locate(const key_type &k, bool &found, size_t hash) {
+        size_t gidx = get_gidx(h1(hash));
+        iterator it = find_internal<iterator, true>(k, gidx, h2(hash), found);
         if (!found && should_grow()) {
             rehash(next_capacity(_capacity));
-            gidx = get_gidx(h1(hash_32));
-            it = find_internal<iterator>(k, gidx, h2(hash_32), found);
+            gidx = get_gidx(h1(hash));
+            it = find_internal<iterator, true>(k, gidx, h2(hash), found);
         }
         return it;
     }
@@ -753,8 +806,8 @@ private:
         for (size_t i = 0; i < _capacity; ++i) {
             if (is_full(static_cast<int8_t>(_ctrl[i]))) {
                 entry_base &entry = _data[i];
-                size_t hash_32 = get_hash(get_key<key_type>(entry));
-                new_table.insert_internal(std::move(entry), new_table.get_gidx(h1(hash_32)), h2(hash_32));
+                size_t hash = get_hash(get_key<key_type>(entry));
+                new_table.insert_internal(std::move(entry), new_table.get_gidx(h1(hash)), h2(hash));
             }
         }
         destroy_table();
@@ -806,24 +859,17 @@ public:
     template <typename ...Args>
     std::pair<iterator, bool> try_emplace(const Key &key, Args &&...args)
     {
-        bool found;
-        auto it = this->insert_reserve(key, found);
-        if (found) {
-            return std::make_pair(it, false);
-        }
-        std::allocator_traits<Allocator>::construct(this->get_allocator(), &it->value(), std::forward<Args>(args)...);
-        return std::make_pair(it, true);
+        return try_emplace_with_hash(key, this->get_hash(key), std::forward<Args>(args)...);
+    }
+    template <typename ...Args>
+    std::pair<iterator, bool> try_emplace_with_hash(const Key &key, size_t hash, Args &&...args)
+    {
+        return this->emplace_key(key, hash, std::forward<Args>(args)...);
     }
     template <typename ...Args>
     std::pair<iterator, bool> try_emplace(Key &&key, Args &&...args)
     {
-        bool found;
-        auto it = this->insert_reserve(std::move(key), found);
-        if (found) {
-            return std::make_pair(it, false);
-        }
-        std::allocator_traits<Allocator>::construct(this->get_allocator(), &it->value(), std::forward<Args>(args)...);
-        return std::make_pair(it, true);
+        return this->emplace_key(std::move(key), this->get_hash(key), std::forward<Args>(args)...);
     }
 };
 

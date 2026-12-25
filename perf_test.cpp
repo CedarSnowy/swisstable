@@ -317,43 +317,55 @@ void test_erase_performance_comparison() {
 }
 
 template<typename MapType>
-void test_iteration_performance(const std::string& name, 
+std::pair<size_t, size_t> test_iteration_performance(const std::string& name, 
                                MapType& map, 
                                size_t iteration_count) {
     auto start = std::chrono::high_resolution_clock::now();
     
-    volatile size_t sum = 0;
+    size_t sum = 0;         // same per-element work as the traverse path: add the value, count the visit
+    size_t visited = 0;
     for (size_t i = 0; i < iteration_count; i++) {
         for (auto it = map.begin(); it != map.end(); ++it) {
             sum += it->second;
+            ++visited;
         }
-    } 
+    }
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
     
     std::cout << name << " iteration time: " << duration << " ns ("
               << "container size: " << map.size() << ", "
-              << "iteration count: " << iteration_count << ")\n";
+              << "iteration count: " << iteration_count << ", "
+              << "visited: " << visited << ", "
+              << "sum: " << sum << ")\n";
+    return {visited, sum};
 }
 
 template<typename MapType>
-void test_iteration_performance_traverse(const std::string& name, 
+std::pair<size_t, size_t> test_iteration_performance_traverse(const std::string& name, 
                                MapType& map, 
                                size_t iteration_count) {
     auto start = std::chrono::high_resolution_clock::now();
     
-    volatile size_t sum = 0;
-    auto cal_sum = [&sum](HashPair<int, int> &pair) {
+    size_t sum = 0;         // same per-element work as the operator++ path: add the value, count the visit
+    size_t visited = 0;
+    auto cal_sum = [&sum, &visited](const auto &pair) {
         sum += pair.second;
+        ++visited;
     };
-    map.ctraverse(map.cbegin(), map.cend(), cal_sum);
+    for (size_t i = 0; i < iteration_count; i++) {
+        map.ctraverse(map.cbegin(), map.cend(), cal_sum);
+    }
     
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
     
     std::cout << name << " traverse iteration time: " << duration << " ns ("
               << "container size: " << map.size() << ", "
-              << "iteration count: " << iteration_count << ")\n";
+              << "iteration count: " << iteration_count << ", "
+              << "visited: " << visited << ", "
+              << "sum: " << sum << ")\n";
+    return {visited, sum};
 }
 
 
@@ -379,13 +391,28 @@ void test_iteration_performance_comparison() {
         }
         
         // 预热缓存
-        for (auto it = your_map.begin(); it != your_map.end(); ++it) {}
+        your_map.ctraverse(your_map.cbegin(), your_map.cend(), [](const auto &) {});
         for (auto it = std_map.begin(); it != std_map.end(); ++it) {}
         
         // 测试迭代性能
-        test_iteration_performance_traverse("swisstable traverse", your_map, iteration_count);
-        test_iteration_performance("swisstable operator ++", your_map, iteration_count);
+        auto [traverse_visited, traverse_sum] = test_iteration_performance_traverse("swisstable traverse", your_map, iteration_count);
+        auto [iter_visited, iter_sum] = test_iteration_performance("swisstable operator ++", your_map, iteration_count);
         test_iteration_performance("std::unordered_map", std_map, iteration_count);
+        // the two timed paths do identical per-element work: visit counts and sums must agree and be exact
+        size_t expected_sum = 0;
+        for (size_t k = 0; k < size; ++k) expected_sum += k;
+        expected_sum *= iteration_count;
+        if (traverse_visited != iter_visited || traverse_sum != iter_sum) {
+            cerr << "[FAIL] traverse vs operator++: visited " << traverse_visited << " vs " << iter_visited
+                 << ", sum " << traverse_sum << " vs " << iter_sum << endl;
+            exit(1);
+        }
+        if (traverse_visited != size * iteration_count || traverse_sum != expected_sum) {
+            cerr << "[FAIL] iteration count/sum: visited " << traverse_visited << " want " << size * iteration_count
+                 << ", sum " << traverse_sum << " want " << expected_sum << endl;
+            exit(1);
+        }
+        cout << "[PASS] traverse and operator++ agree: visited " << traverse_visited << ", sum " << traverse_sum << endl;
     }
 }
 
@@ -527,17 +554,21 @@ void test_random_operations(size_t num_ops = 1000000, int key_range = 10000) {
                 op_history.push_back(op_desc);
                 
                 unordered_map<int, int> test_elements;
-                for (auto it = test_map.begin(); it != test_map.end(); ++it) {
-                    if (test_elements.count(it->first)) {
-                        log_error("Duplicate key in iteration: " + to_string(it->first));
+                size_t test_visited = 0;
+                test_map.ctraverse(test_map.cbegin(), test_map.cend(), [&](const auto &entry) {
+                    ++test_visited;
+                    if (test_elements.count(entry.first)) {
+                        log_error("Duplicate key in iteration: " + to_string(entry.first));
                     }
-                    test_elements[it->first] = it->second;
+                    test_elements[entry.first] = entry.second;
+                });
+                if (test_visited != test_map.size()) {
+                    log_error("Visit count mismatch! Visited: " + to_string(test_visited) +
+                              " Size: " + to_string(test_map.size()));
                 }
                 
                 if (test_elements.size() != ref_map.size()) {
-                    for (auto it = test_map.begin(); it != test_map.end(); ++it) {
-                            cout << it->second <<" ";
-                        }
+                    test_map.ctraverse(test_map.cbegin(), test_map.cend(), [](const auto &entry) { cout << entry.second << " "; });
                     cout << endl;
                     log_error("Size mismatch! Iteration: " + to_string(test_elements.size()) +
                               " Expected: " + to_string(ref_map.size()));
@@ -599,8 +630,14 @@ void test_random_operations(size_t num_ops = 1000000, int key_range = 10000) {
     
     // 最终完整性检查
     unordered_map<int, int> final_elements;
-    for (auto it = test_map.begin(); it != test_map.end(); ++it) {
-        final_elements[it->first] = it->second;
+    size_t final_visited = 0;
+    test_map.ctraverse(test_map.cbegin(), test_map.cend(), [&](const auto &entry) {
+        ++final_visited;
+        final_elements[entry.first] = entry.second;
+    });
+    if (final_visited != test_map.size()) {
+        log_error("Final visit count mismatch! Visited: " + to_string(final_visited) +
+                  " Size: " + to_string(test_map.size()));
     }
     
     if (final_elements.size() != ref_map.size()) {
